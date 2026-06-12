@@ -1,0 +1,942 @@
+#!/usr/bin/env python3
+"""
+postman-extract — Extract any Postman-hosted API docs section to Markdown.
+Single-file executable. No external dependencies. Pure Python 3 stdlib.
+"""
+
+import argparse
+import html as html_lib
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+VERSION     = "1.1.0"
+INSTALL_URL = "https://raw.githubusercontent.com/yourname/postman-docs-extractor/main/postman-extract"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Terminal colours (gracefully disabled when not a TTY)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_USE_COLOR = sys.stdout.isatty()
+
+def _c(code, text):
+    return f"\033[{code}m{text}\033[0m" if _USE_COLOR else text
+
+def bold(t):    return _c("1",    t)
+def dim(t):     return _c("2",    t)
+def green(t):   return _c("32",   t)
+def yellow(t):  return _c("33",   t)
+def blue(t):    return _c("34",   t)
+def cyan(t):    return _c("36",   t)
+def red(t):     return _c("31",   t)
+def magenta(t): return _c("35",   t)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# docs command
+# ─────────────────────────────────────────────────────────────────────────────
+
+DOCS = """
+{title}
+
+  Extract any section from a Postman-hosted API documentation page and save
+  it as clean Markdown — complete with all headers, request body, cURL
+  examples, and every sample response.
+
+  Works with {any} Postman-hosted docs page. Zero external dependencies.
+
+{usage_head}
+
+  {cmd} {flag_url} {arg_url}
+  {cmd} {flag_serve}
+  {cmd} {subcmd_docs}
+  {cmd} {flag_version}
+
+{commands_head}
+
+  {h_url}
+    Fetch the section at the given Postman docs URL and save it as Markdown.
+    The URL {must} include a section anchor  (#<section-id>).
+
+  {h_serve}
+    Start the web UI. Open {browser} in your browser, paste a URL,
+    click Extract — then Copy or Download the .md file.
+
+  {h_docs}
+    Show this help page.
+
+  {h_version}
+    Print the installed version.
+
+{options_head}
+
+  {o_url}          Postman docs URL with a section anchor
+  {o_output}   Output file (default: auto-named from the section title)
+  {o_port}    Port for the web UI server  (default: {default_port})
+
+{examples_head}
+
+  {ex1_c}
+  {ex1}
+
+  {ex2_c}
+  {ex2}
+
+  {ex3_c}
+  {ex3}
+
+  {ex4_c}
+  {ex4}
+
+  {ex5_c}
+  {ex5}
+
+{how_head}
+
+  1. Reads {owner} and {pub} from the Postman docs page <meta> tags
+  2. Calls Postman's internal collection API to fetch the full JSON
+  3. Locates the section by the  #{anchor}  in the URL
+  4. Converts HTML description → clean Markdown  (tables, code blocks, lists)
+  5. Builds the headers table, cURL example, and all sample responses
+  6. Writes the output as a  .md  file
+
+{uninstall_head}
+
+  {uninst}
+
+  Or manually:  {manual}
+
+{ver_line}
+"""
+
+def print_docs():
+    print(DOCS.format(
+        title        = bold(f"  postman-extract  v{VERSION}"),
+        any          = bold("any"),
+        usage_head   = bold("USAGE"),
+        cmd          = cyan("postman-extract"),
+        flag_url     = yellow("--url"),
+        arg_url      = dim("<postman-docs-url>#<section-id>"),
+        flag_serve   = yellow("--serve") + dim(" [--port <number>]"),
+        subcmd_docs  = yellow("docs"),
+        flag_version = yellow("--version"),
+
+        commands_head = bold("COMMANDS"),
+
+        h_url   = bold("  --url") + " " + dim("<url>"),
+        must    = bold("must"),
+        h_serve = bold("  --serve"),
+        browser = cyan("http://localhost:3000"),
+        h_docs  = bold("  docs"),
+        h_version = bold("  --version"),
+
+        options_head  = bold("OPTIONS"),
+        o_url    = cyan("  --url <url>        "),
+        o_output = cyan("  -o, --output <file>"),
+        o_port   = cyan("  --port <number>    "),
+        default_port = bold("3000"),
+
+        examples_head = bold("EXAMPLES"),
+        ex1_c = dim("  # Extract a section — file auto-named from the section title"),
+        ex1   = cyan("  postman-extract") + " --url " +
+                yellow('"https://docs.korapay.com/#8a602daa-6e83-4118-9ff3-ba8c09ab6f48"'),
+        ex2_c = dim("  # Extract and save to a specific file"),
+        ex2   = cyan("  postman-extract") + " --url " +
+                yellow('"https://docs.korapay.com/#8a602daa-..."') + " -o query-charge.md",
+        ex3_c = dim("  # Start the web UI on the default port (3000)"),
+        ex3   = cyan("  postman-extract") + " --serve",
+        ex4_c = dim("  # Start the web UI on a custom port"),
+        ex4   = cyan("  postman-extract") + " --serve --port " + yellow("8080"),
+        ex5_c = dim("  # Open web UI in browser automatically (macOS)"),
+        ex5   = cyan("  postman-extract") + " --serve & " + cyan("open") +
+                " http://localhost:3000",
+
+        how_head      = bold("HOW IT WORKS"),
+        owner         = bold("ownerId"),
+        pub           = bold("publishedId"),
+        anchor        = bold("<section-id>"),
+
+        uninstall_head = bold("UNINSTALL"),
+        uninst  = cyan("  curl -fsSL") + " " +
+                  yellow("https://raw.githubusercontent.com/yourname/postman-docs-extractor/main/uninstall.sh") +
+                  cyan(" | sh"),
+        manual  = cyan("  rm $(which postman-extract)"),
+
+        ver_line = dim(f"  postman-extract v{VERSION} — https://github.com/yourname/postman-docs-extractor"),
+    ))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# HTML → Markdown
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _strip_tags(h):
+    return re.sub(r"<[^>]+>", "", h)
+
+def _inline_md(h):
+    h = re.sub(r"<strong[^>]*>(.*?)</strong>", r"**\1**", h, flags=re.DOTALL)
+    h = re.sub(r"<b[^>]*>(.*?)</b>",           r"**\1**", h, flags=re.DOTALL)
+    h = re.sub(r"<em[^>]*>(.*?)</em>",         r"*\1*",   h, flags=re.DOTALL)
+    h = re.sub(r"<i[^>]*>(.*?)</i>",           r"*\1*",   h, flags=re.DOTALL)
+    h = re.sub(r"<code[^>]*>(.*?)</code>",     r"`\1`",   h, flags=re.DOTALL)
+    h = re.sub(r'<a[^>]*href=["\']([^"\']*)["\'][^>]*>(.*?)</a>',
+               r"[\2](\1)", h, flags=re.DOTALL)
+    return h
+
+def _cell_text(cell_html):
+    c = _inline_md(cell_html)
+    c = re.sub(r"<br\s*/?>", " ", c)
+    c = _strip_tags(c).strip()
+    c = html_lib.unescape(c)
+    c = re.sub(r"\s+", " ", c).replace("|", "\\|")
+    return c
+
+def html_to_md(h):
+    if not h:
+        return ""
+
+    def _replace_pre(m):
+        full   = m.group(0)
+        lang_m = re.search(r"class=[\"'][^\"']*language-(\w+)", full)
+        lang   = lang_m.group(1) if lang_m else ""
+        code_m = re.search(r"<code[^>]*>(.*?)</code>", full, re.DOTALL)
+        code   = code_m.group(1) if code_m else ""
+        code   = re.sub(r"<[^>]+>", "", code)
+        code   = html_lib.unescape(code).strip()
+        return f"\n```{lang}\n{code}\n```\n"
+
+    h = re.sub(r"<pre[^>]*>.*?</pre>", _replace_pre, h, flags=re.DOTALL)
+
+    def _replace_table(m):
+        rows = re.findall(r"<tr[^>]*>(.*?)</tr>", m.group(0), re.DOTALL)
+        if not rows:
+            return ""
+        parsed = []
+        for row_html in rows:
+            cells = re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", row_html, re.DOTALL)
+            parsed.append([_cell_text(c) for c in cells])
+        if not parsed:
+            return ""
+        ncols  = max(len(r) for r in parsed)
+        parsed = [r + [""] * (ncols - len(r)) for r in parsed]
+        md     = "\n"
+        md    += "| " + " | ".join(parsed[0]) + " |\n"
+        md    += "|" + "|".join(["---"] * ncols) + "|\n"
+        for row in parsed[1:]:
+            md += "| " + " | ".join(row) + " |\n"
+        return md + "\n"
+
+    h = re.sub(r"<table[^>]*>.*?</table>", _replace_table, h, flags=re.DOTALL)
+    h = _inline_md(h)
+
+    for i in range(6, 0, -1):
+        h = re.sub(
+            rf"<h{i}[^>]*>(.*?)</h{i}>",
+            lambda m, lv=i: f'\n{"#" * lv} {_strip_tags(m.group(1)).strip()}\n',
+            h, flags=re.DOTALL,
+        )
+
+    h = re.sub(r"<p[^>]*>(.*?)</p>", r"\n\1\n", h, flags=re.DOTALL)
+
+    def _replace_ul(m):
+        items = re.findall(r"<li[^>]*>(.*?)</li>", m.group(1), re.DOTALL)
+        return "\n" + "\n".join("- " + _strip_tags(it).strip() for it in items) + "\n"
+    h = re.sub(r"<ul[^>]*>(.*?)</ul>", _replace_ul, h, flags=re.DOTALL)
+
+    def _replace_ol(m):
+        items = re.findall(r"<li[^>]*>(.*?)</li>", m.group(1), re.DOTALL)
+        return "\n" + "\n".join(
+            f"{i+1}. " + _strip_tags(it).strip() for i, it in enumerate(items)
+        ) + "\n"
+    h = re.sub(r"<ol[^>]*>(.*?)</ol>", _replace_ol, h, flags=re.DOTALL)
+
+    h = re.sub(r"<br\s*/?>",    "  \n",    h)
+    h = re.sub(r"<hr[^>]*/?>",  "\n---\n", h)
+    h = re.sub(r"<[^>]+>",      "",        h)
+    h = html_lib.unescape(h)
+    h = re.sub(r"\n{3,}", "\n\n", h)
+    return h.strip()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Page meta extractor
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _MetaParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.meta = {}
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "meta":
+            d = dict(attrs)
+            if d.get("name") and d.get("content"):
+                self.meta[d["name"]] = d["content"]
+
+def _fetch_page_meta(page_url):
+    req = urllib.request.Request(page_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        raw = r.read().decode("utf-8", errors="replace")
+    p = _MetaParser()
+    p.feed(raw)
+    return p.meta
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Postman collection fetcher
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _fetch_collection(base_url, owner_id, published_id):
+    api = (
+        f"{base_url}/api/collections/{owner_id}/{published_id}"
+        "?segregateAuth=true&versionTag=latest"
+    )
+    req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+def _find_item(items, target_id):
+    for item in items:
+        if item.get("id") == target_id or item.get("_postman_id") == target_id:
+            return item
+        if "item" in item:
+            found = _find_item(item["item"], target_id)
+            if found:
+                return found
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Headers helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _active_headers(header_list):
+    out = []
+    for h in (header_list or []):
+        if h.get("disabled"):
+            continue
+        key  = h.get("key",  "").strip()
+        val  = h.get("value","").strip()
+        desc = h.get("description", "").strip()
+        if key:
+            out.append((key, val, desc))
+    return out
+
+def _resolve_auth_header(auth):
+    if not auth or auth.get("isInherited", True):
+        return None
+    atype = auth.get("type", "")
+    if atype == "bearer":
+        bearer  = auth.get("bearer", {})
+        configs = bearer.get("basicConfig", []) if isinstance(bearer, dict) else []
+        token   = next((c["value"] for c in configs if c.get("key") == "token"), "<token>")
+        return ("Authorization", f"Bearer {token}", "Secret key authentication")
+    if atype == "basic":
+        return ("Authorization", "Basic <base64(user:pass)>", "Basic authentication")
+    if atype == "apikey":
+        apikey  = auth.get("apikey", {})
+        configs = apikey.get("basicConfig", []) if isinstance(apikey, dict) else []
+        k = next((c["value"] for c in configs if c.get("key") == "key"),   "X-API-Key")
+        v = next((c["value"] for c in configs if c.get("key") == "value"), "<api-key>")
+        return (k, v, "API key authentication")
+    return None
+
+def _build_curl(method, url, all_headers, body):
+    parts = [f'curl -X {method} "{url}"']
+    for key, val, _ in all_headers:
+        parts.append(f'  -H "{key}: {val}"')
+    if body and body.get("mode") == "raw":
+        raw = (body.get("raw") or "").strip()
+        if raw:
+            parts.append(f"  -d '{raw.replace(chr(39), chr(39)+chr(92)+chr(39)+chr(39))}'")
+    return " \\\n".join(parts)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# URL / request helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _resolve_url(request):
+    url = request.get("url", "")
+    if isinstance(url, str):
+        return url
+    if isinstance(url, dict):
+        host = "".join(url.get("host", []))
+        path = "/".join(url.get("path", []))
+        return f"{host}/{path}"
+    obj  = request.get("urlObject", {})
+    host = "".join(obj.get("host", []))
+    path = "/".join(obj.get("path", []))
+    return f"{host}/{path}"
+
+def _path_variables(request):
+    url = request.get("url", {})
+    if isinstance(url, dict):
+        return url.get("variable", [])
+    return request.get("urlObject", {}).get("variable", [])
+
+def _query_params(request):
+    url = request.get("url", {})
+    if isinstance(url, dict):
+        return [q for q in url.get("query", []) if not q.get("disabled")]
+    return []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Item → Markdown renderer
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _status_emoji(code):
+    if code is None: return "📋"
+    code = int(code)
+    if code < 300:   return "✅"
+    elif code < 400: return "↩️"
+    elif code < 500: return "❌"
+    return "💥"
+
+def item_to_markdown(item):
+    lines     = []
+    name      = item.get("name", "Untitled")
+    req       = item.get("request", {})
+    responses = item.get("response", [])
+    method    = req.get("method", "GET")
+    url       = _resolve_url(req)
+    auth      = req.get("auth", {})
+    body      = req.get("body", {})
+
+    lines.append(f"# {name}\n")
+    lines.append(f"**Endpoint:** `{method}` `{url}`\n")
+
+    # ── Assemble headers list ──────────────────────────────────────────────
+    auth_header     = _resolve_auth_header(auth)
+    req_headers     = _active_headers(req.get("header", []))
+    auth_key_lower  = auth_header[0].lower() if auth_header else ""
+
+    all_headers = []
+    if auth_header:
+        all_headers.append(auth_header)
+
+    for key, val, desc in req_headers:
+        if key.lower() != auth_key_lower:
+            all_headers.append((key, val, desc))
+
+    # Infer Content-Type when missing on raw body requests
+    body_mode = body.get("mode", "") if body else ""
+    has_ct    = any(k.lower() == "content-type" for k, _, _ in all_headers)
+    if body_mode == "raw" and not has_ct:
+        lang   = body.get("options", {}).get("raw", {}).get("language", "json")
+        ct_map = {"json": "application/json", "xml": "application/xml", "text": "text/plain"}
+        ct     = ct_map.get(lang, "application/json")
+        pos    = 1 if auth_header else 0
+        all_headers.insert(pos, ("Content-Type", ct, ""))
+
+    # ── Headers table ──────────────────────────────────────────────────────
+    if all_headers:
+        lines.append("## Headers\n")
+        lines.append("| Header | Value | Description |")
+        lines.append("|--------|-------|-------------|")
+        for key, val, desc in all_headers:
+            lines.append(f"| `{key}` | `{val}` | {desc} |")
+        lines.append("")
+
+    # ── Description ───────────────────────────────────────────────────────
+    desc = req.get("description", "")
+    if desc:
+        lines.append(html_to_md(desc))
+        lines.append("")
+
+    # ── Path variables ─────────────────────────────────────────────────────
+    variables = _path_variables(req)
+    if variables:
+        lines.append("## Path Variables\n")
+        lines.append("| Variable | Example Value |")
+        lines.append("|----------|---------------|")
+        for v in variables:
+            lines.append(f"| `:{v.get('key','')}` | `{v.get('value','')}` |")
+        lines.append("")
+
+    # ── Query parameters ───────────────────────────────────────────────────
+    query_params = _query_params(req)
+    if query_params:
+        lines.append("## Query Parameters\n")
+        lines.append("| Parameter | Value | Description |")
+        lines.append("|-----------|-------|-------------|")
+        for q in query_params:
+            lines.append(
+                f"| `{q.get('key','')}` | `{q.get('value','')}` | {q.get('description','')} |"
+            )
+        lines.append("")
+
+    # ── Request body ───────────────────────────────────────────────────────
+    if body and body_mode == "raw":
+        raw  = (body.get("raw") or "").strip()
+        lang = body.get("options", {}).get("raw", {}).get("language", "json")
+        if raw:
+            lines.append("## Request Body\n")
+            lines.append(f"```{lang}\n{raw}\n```\n")
+
+    # ── cURL example ───────────────────────────────────────────────────────
+    lines.append("## cURL Example\n")
+    lines.append("```bash")
+    lines.append(_build_curl(method, url, all_headers, body))
+    lines.append("```\n")
+
+    # ── Sample responses ───────────────────────────────────────────────────
+    if responses:
+        lines.append("---\n")
+        lines.append("## Sample Responses\n")
+        for resp in responses:
+            resp_name = resp.get("name", "Response")
+            code      = resp.get("code")
+            status    = resp.get("status", "")
+            emoji     = _status_emoji(code)
+            suffix    = f" — HTTP {code} {status}".rstrip() if code else ""
+
+            lines.append(f"### {emoji} {resp_name}{suffix}\n")
+
+            # Unique originalRequest body for this example
+            orig      = resp.get("originalRequest", {})
+            orig_body = orig.get("body", {})
+            base_raw  = (body.get("raw") or "").strip() if body else ""
+            if orig_body and orig_body.get("mode") == "raw":
+                orig_raw = (orig_body.get("raw") or "").strip()
+                if orig_raw and orig_raw != base_raw:
+                    lang = orig_body.get("options", {}).get("raw", {}).get("language", "json")
+                    lines.append(f"**Request Body:**\n```{lang}\n{orig_raw}\n```\n")
+
+            # Extra headers specific to this response example
+            orig_headers = _active_headers(orig.get("header", []))
+            top_keys     = {k.lower() for k, _, _ in all_headers}
+            extra        = [
+                (k, v, d) for k, v, d in orig_headers
+                if k.lower() not in top_keys and k.lower() != auth_key_lower
+            ]
+            if extra:
+                lines.append("**Additional Headers:**\n")
+                lines.append("| Header | Value |")
+                lines.append("|--------|-------|")
+                for k, v, _ in extra:
+                    lines.append(f"| `{k}` | `{v}` |")
+                lines.append("")
+
+            # Response body
+            body_str = (resp.get("body") or "").strip()
+            if body_str:
+                lang = resp.get("_postman_previewlanguage") or "json"
+                lines.append(f"```{lang}\n{body_str}\n```\n")
+
+            lines.append("---\n")
+
+    return "\n".join(lines)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Core extraction pipeline
+# ─────────────────────────────────────────────────────────────────────────────
+
+def extract(url):
+    parsed   = urllib.parse.urlparse(url)
+    base_url = f"{parsed.scheme}://{parsed.netloc}"
+    item_id  = parsed.fragment.lstrip("#")
+
+    if not item_id:
+        raise ValueError(
+            "No section ID found in the URL.\n"
+            "The URL must end with a section anchor, e.g:\n"
+            "  https://docs.example.com/#8a602daa-6e83-4118-9ff3-ba8c09ab6f48\n\n"
+            "Tip: run  postman-extract docs  for usage examples."
+        )
+
+    page_url = base_url + (parsed.path or "/")
+    meta     = _fetch_page_meta(page_url)
+
+    owner_id     = meta.get("ownerId")
+    published_id = meta.get("publishedId")
+
+    if not owner_id or not published_id:
+        raise ValueError(
+            "Could not find ownerId / publishedId in the page <meta> tags.\n"
+            "This URL may not be a Postman-hosted documentation page."
+        )
+
+    collection = _fetch_collection(base_url, owner_id, published_id)
+    item       = _find_item(collection.get("item", []), item_id)
+
+    if not item:
+        raise ValueError(
+            f'Section ID "{item_id}" was not found in this collection.\n'
+            "Double-check the URL anchor matches a section in the docs."
+        )
+
+    markdown = item_to_markdown(item)
+    filename = (
+        re.sub(r"[^\w\-]", "-", item.get("name", "output"))
+        .lower().strip("-") + ".md"
+    )
+    return markdown, filename, item.get("name", "output")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Web UI HTML
+# ─────────────────────────────────────────────────────────────────────────────
+
+_HTML_UI = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Postman Docs Extractor</title>
+<style>
+  :root {
+    --bg:      #0f1117;
+    --surface: #1a1d27;
+    --border:  #2d3147;
+    --accent:  #5b72f5;
+    --accent2: #7c3aed;
+    --green:   #22c55e;
+    --text:    #e2e8f0;
+    --muted:   #8892a4;
+    --code-bg: #131620;
+    --radius:  10px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    min-height: 100vh; display: flex; flex-direction: column;
+  }
+  header {
+    padding: 22px 32px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 14px;
+  }
+  .logo {
+    width: 40px; height: 40px; flex-shrink: 0;
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    border-radius: 10px; display: flex; align-items: center;
+    justify-content: center; font-size: 20px;
+  }
+  header h1 { font-size: 1.2rem; font-weight: 700; }
+  header p  { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+  .badge {
+    margin-left: auto; flex-shrink: 0;
+    font-size: 0.7rem; background: var(--border);
+    color: var(--muted); padding: 3px 9px; border-radius: 999px;
+  }
+  main {
+    flex: 1; max-width: 920px; width: 100%;
+    margin: 0 auto; padding: 36px 24px;
+    display: flex; flex-direction: column; gap: 24px;
+  }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 22px;
+  }
+  .card label {
+    display: block; font-size: 0.75rem; font-weight: 700;
+    color: var(--muted); text-transform: uppercase;
+    letter-spacing: 0.6px; margin-bottom: 10px;
+  }
+  .input-row { display: flex; gap: 10px; }
+  .input-row input {
+    flex: 1; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 8px; color: var(--text);
+    font-size: 0.9rem; padding: 11px 14px; outline: none;
+    transition: border-color 0.2s;
+  }
+  .input-row input:focus { border-color: var(--accent); }
+  .input-row input::placeholder { color: var(--muted); }
+  .hint { margin-top: 10px; font-size: 0.77rem; color: var(--muted); }
+  .hint code {
+    background: var(--border); border-radius: 4px;
+    padding: 1px 6px; font-size: 0.77rem; color: #a5b4fc;
+  }
+  button {
+    padding: 11px 20px; border-radius: 8px; border: none;
+    cursor: pointer; font-size: 0.88rem; font-weight: 600;
+    transition: opacity 0.15s, transform 0.1s; white-space: nowrap;
+  }
+  button:active { transform: scale(0.97); }
+  button:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
+  .btn-primary  { background: linear-gradient(135deg, var(--accent), var(--accent2)); color:#fff; }
+  .btn-secondary{ background: var(--border); color: var(--text); }
+  .btn-success  { background: var(--green);  color: #fff; }
+  .status {
+    align-items: center; gap: 10px; padding: 12px 16px;
+    border-radius: 8px; font-size: 0.87rem; display: none;
+  }
+  .status.loading { background:#1e2b4a; border:1px solid #2d4a8a; color:#93c5fd; display:flex; }
+  .status.error   { background:#2d1515; border:1px solid #5a2020; color:#fca5a5; display:flex; }
+  .status.success { background:#152d1e; border:1px solid #1a5c30; color:#86efac; display:flex; }
+  .spinner {
+    width:16px; height:16px; flex-shrink:0;
+    border:2px solid rgba(255,255,255,0.2);
+    border-top-color:currentColor; border-radius:50%;
+    animation:spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .output-card { display:none; }
+  .output-card.visible { display:block; }
+  .output-header {
+    display:flex; align-items:center;
+    justify-content:space-between;
+    margin-bottom:14px; gap:10px; flex-wrap:wrap;
+  }
+  .output-header .title {
+    font-size:0.75rem; font-weight:700;
+    color:var(--muted); text-transform:uppercase; letter-spacing:0.6px;
+  }
+  .output-actions { display:flex; gap:8px; }
+  .output-body {
+    background:var(--code-bg); border:1px solid var(--border);
+    border-radius:8px; padding:20px;
+    overflow:auto; max-height:560px;
+  }
+  .output-body pre {
+    font-family:"SF Mono","Fira Code","Cascadia Code",monospace;
+    font-size:0.81rem; line-height:1.65;
+    color:#c9d1d9; white-space:pre-wrap; word-break:break-word;
+  }
+  .stats {
+    display:flex; gap:20px; flex-wrap:wrap;
+    font-size:0.78rem; color:var(--muted); margin-top:10px;
+  }
+  .stats span b { color:var(--text); }
+  footer {
+    text-align:center; padding:18px;
+    font-size:0.74rem; color:var(--muted);
+    border-top:1px solid var(--border);
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">📄</div>
+  <div>
+    <h1>Postman Docs Extractor</h1>
+    <p>Paste any Postman-hosted docs URL with a section anchor — get clean Markdown</p>
+  </div>
+  <span class="badge">v__VERSION__</span>
+</header>
+<main>
+  <div class="card">
+    <label>Postman Docs URL</label>
+    <div class="input-row">
+      <input type="url" id="urlInput"
+        placeholder="https://docs.korapay.com/#8a602daa-6e83-4118-9ff3-ba8c09ab6f48"
+        autocomplete="off" spellcheck="false"/>
+      <button class="btn-primary" id="extractBtn" onclick="doExtract()">Extract →</button>
+    </div>
+    <p class="hint">URL must include a section anchor:
+      <code>https://docs.example.com/#&lt;section-id&gt;</code>
+    </p>
+  </div>
+  <div class="status" id="statusBox">
+    <div class="spinner" id="spinner"></div>
+    <span id="statusMsg"></span>
+  </div>
+  <div class="card output-card" id="outputCard">
+    <div class="output-header">
+      <span class="title" id="outputTitle">Output</span>
+      <div class="output-actions">
+        <button class="btn-secondary" onclick="copyMd()">Copy</button>
+        <button class="btn-success"   onclick="downloadMd()">Download .md</button>
+      </div>
+    </div>
+    <div class="output-body"><pre id="outputPre"></pre></div>
+    <div class="stats" id="statsRow"></div>
+  </div>
+</main>
+<footer>postman-extract v__VERSION__ — pure Python, zero dependencies</footer>
+<script>
+let _md = '', _fn = 'output.md';
+async function doExtract() {
+  const url = document.getElementById('urlInput').value.trim();
+  if (!url) { showStatus('error','Please enter a URL.'); return; }
+  const btn = document.getElementById('extractBtn');
+  btn.disabled = true;
+  showStatus('loading','Fetching collection from Postman…');
+  hideOutput();
+  try {
+    const res  = await fetch('/api/extract',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+    const data = await res.json();
+    if (data.error) { showStatus('error', data.error); }
+    else {
+      _md = data.markdown; _fn = data.filename;
+      showStatus('success', `✓ Extracted "${data.name}" successfully`);
+      showOutput(data);
+    }
+  } catch(e) { showStatus('error','Request failed: '+e.message); }
+  finally    { btn.disabled = false; }
+}
+function showStatus(type, msg) {
+  const box = document.getElementById('statusBox');
+  box.className = 'status '+type; box.style.display = 'flex';
+  document.getElementById('statusMsg').textContent = msg;
+  document.getElementById('spinner').style.display = type==='loading' ? 'block' : 'none';
+}
+function showOutput(data) {
+  document.getElementById('outputTitle').textContent = data.name;
+  document.getElementById('outputPre').textContent   = data.markdown;
+  document.getElementById('outputCard').classList.add('visible');
+  const lines = data.markdown.split('\n').length;
+  const bytes = new Blob([data.markdown]).size;
+  document.getElementById('statsRow').innerHTML =
+    `<span><b>${lines}</b> lines</span><span><b>${bytes.toLocaleString()}</b> bytes</span><span>→ <b>${data.filename}</b></span>`;
+}
+function hideOutput() { document.getElementById('outputCard').classList.remove('visible'); }
+function copyMd() {
+  navigator.clipboard.writeText(_md).then(()=>{
+    const btn=event.target, orig=btn.textContent;
+    btn.textContent='✓ Copied!'; setTimeout(()=>btn.textContent=orig,1800);
+  });
+}
+function downloadMd() {
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([_md],{type:'text/markdown'}));
+  a.download=_fn; a.click(); URL.revokeObjectURL(a.href);
+}
+document.addEventListener('DOMContentLoaded',()=>{
+  document.getElementById('urlInput').addEventListener('keydown',e=>{
+    if(e.key==='Enter') doExtract();
+  });
+});
+</script>
+</body>
+</html>
+"""
+
+_HTML_UI = _HTML_UI.replace("__VERSION__", VERSION)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# HTTP handler
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        print(f"  {self.address_string()}  {fmt % args}")
+
+    def _json(self, data, code=200):
+        body = json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type",   "application/json")
+        self.send_header("Content-Length", len(body))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            body = _HTML_UI.encode()
+            self.send_response(200)
+            self.send_header("Content-Type",   "text/html; charset=utf-8")
+            self.send_header("Content-Length", len(body))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self._json({"error": "Not found"}, 404)
+
+    def do_POST(self):
+        if self.path == "/api/extract":
+            length = int(self.headers.get("Content-Length", 0))
+            try:
+                payload = json.loads(self.rfile.read(length))
+            except Exception:
+                self._json({"error": "Invalid JSON"}, 400); return
+
+            url = (payload.get("url") or "").strip()
+            if not url:
+                self._json({"error": "url is required"}, 400); return
+
+            try:
+                markdown, filename, name = extract(url)
+                self._json({"markdown": markdown, "filename": filename, "name": name})
+            except Exception as e:
+                self._json({"error": str(e)}, 400)
+        else:
+            self._json({"error": "Not found"}, 404)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CLI entry point
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _cli():
+    # Handle `postman-extract docs` before argparse
+    if len(sys.argv) == 2 and sys.argv[1] == "docs":
+        print_docs()
+        return
+
+    parser = argparse.ArgumentParser(
+        prog="postman-extract",
+        add_help=True,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Extract any Postman-hosted API docs section to Markdown.",
+        epilog="Run  postman-extract docs  for full usage guide and examples.",
+    )
+    parser.add_argument("--url",     help="Postman docs URL with section anchor (#id)")
+    parser.add_argument("-o", "--output", help="Output .md file (default: auto-named)")
+    parser.add_argument("--serve",   action="store_true", help="Start the web UI server")
+    parser.add_argument("--port",    type=int, default=3000, help="Web UI port (default: 3000)")
+    parser.add_argument("--version", action="store_true",   help="Show version and exit")
+
+    args = parser.parse_args()
+
+    # ── version ────────────────────────────────────────────────────────────
+    if args.version:
+        print(f"postman-extract v{VERSION}")
+        return
+
+    # ── web UI ─────────────────────────────────────────────────────────────
+    if args.serve:
+        server = HTTPServer(("0.0.0.0", args.port), _Handler)
+        print(f"\n  {green('🚀')}  {bold('postman-extract')} {dim('v'+VERSION)}")
+        print(f"  {'─'*48}")
+        print(f"  {cyan('Web UI')}  →  {yellow(f'http://localhost:{args.port}')}")
+        print(f"  {cyan('API')}     →  POST {dim(f'http://localhost:{args.port}/api/extract')}")
+        print(f"  {'─'*48}")
+        print(f"  {dim('Press Ctrl+C to stop.')}\n")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print(f"\n  {dim('Stopped.')} {green('✓')}")
+        return
+
+    # ── CLI extraction ─────────────────────────────────────────────────────
+    if not args.url:
+        print(f"\n  {bold('postman-extract')} {dim('v'+VERSION)}")
+        print(f"\n  {yellow('Usage:')}")
+        print(f"    {cyan('postman-extract')} --url {dim('<url>#<section-id>')}")
+        print(f"    {cyan('postman-extract')} --serve {dim('[--port <number>]')}")
+        print(f"    {cyan('postman-extract')} docs")
+        print(f"\n  {dim('Run')}  {cyan('postman-extract docs')}  {dim('for full documentation.')}\n")
+        sys.exit(1)
+
+    print(f"\n  {dim('⏳  Fetching')}  {args.url}")
+    try:
+        markdown, auto_name, section_name = extract(args.url)
+    except ValueError as e:
+        print(f"\n  {red('❌  Error:')} {e}\n", file=sys.stderr)
+        sys.exit(1)
+    except urllib.error.URLError as e:
+        print(f"\n  {red('❌  Network error:')} {e}\n", file=sys.stderr)
+        sys.exit(1)
+
+    out_path = args.output or auto_name
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(markdown)
+
+    abs_path = os.path.abspath(out_path)
+    print(f"  {green('✅  Saved')}    →  {bold(abs_path)}")
+    print(f"  {dim('Section')}   :  {section_name}")
+    print(f"  {dim('Lines')}     :  {len(markdown.splitlines())}")
+    print(f"  {dim('Size')}      :  {len(markdown):,} bytes\n")
+
+
+if __name__ == "__main__":
+    _cli()
