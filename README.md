@@ -20,10 +20,10 @@ No Python packages. No pip. No npm. Just a single Python 3 script.
 
 ## Install
 
-After this repo is published on GitHub, install with:
+install with:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USERNAME/postman-docs-extractor/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/NathBabs/postman-docs-extractor/main/install.sh | sh
 ```
 
 Then run:
@@ -31,8 +31,6 @@ Then run:
 ```bash
 postman-extract docs
 ```
-
-> Replace `YOUR_GITHUB_USERNAME` with the real GitHub username/org after creating the repo.
 
 ---
 
